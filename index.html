@@ -5473,6 +5473,66 @@ function wrapDraftText(text, maxWidth) {
   return out;
 }
 
+// Sprint 2-6: equipped augment icons rendered into the MatchHUD bottom
+// corners. P1 anchors at left (isP1=true), P2 anchors at right. Each icon
+// is 32×32 with a tier-color frame and a 2-letter abbreviation. While the
+// per-player flash timer for an augment is positive, the icon gets:
+//   - thicker tier-color frame
+//   - expanding tier-color glow ring
+//   - effect name (Japanese) drawn just above the icon
+//
+// Continuous passive augments (skyran, iron_shield, etc.) do not flash —
+// their icons render at base opacity since they're "always on".
+function drawAugmentIcons(p, x, y, isP1) {
+  if (!p || !p.equippedAugments || p.equippedAugments.length === 0) return;
+  const iconSize = 32;
+  const gap = 4;
+  for (let i = 0; i < p.equippedAugments.length; i++) {
+    const aug = p.equippedAugments[i];
+    if (!aug) continue;
+    const ix = x + i * (iconSize + gap);
+    const iy = y;
+    const tierColor = AUGMENT_TIER_COLORS[aug.tier] || '#FFFFFF';
+    const flashRemaining = (p._augFlash && p._augFlash[aug.id]) || 0;
+    const isFlashing = flashRemaining > 0;
+    const flashProgress = isFlashing ? (flashRemaining / AUGMENT_FLASH_FRAMES) : 0; // 1 → 0
+    // Background
+    ctx.fillStyle = isFlashing ? 'rgba(45, 45, 70, 0.95)' : 'rgba(15, 15, 25, 0.7)';
+    ctx.fillRect(ix, iy, iconSize, iconSize);
+    // Tier color frame
+    ctx.strokeStyle = tierColor;
+    ctx.lineWidth = isFlashing ? 3 : 1.5;
+    ctx.strokeRect(ix + 0.5, iy + 0.5, iconSize - 1, iconSize - 1);
+    // Abbreviation label
+    ctx.fillStyle = isFlashing ? '#FFFFFF' : tierColor;
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(AUGMENT_HUD_ABBREV[aug.id] || '?', ix + iconSize / 2, iy + iconSize / 2);
+    ctx.textBaseline = 'alphabetic';
+    // Flash glow ring (expands outward as flash fades)
+    if (isFlashing) {
+      ctx.save();
+      ctx.strokeStyle = tierColor;
+      ctx.globalAlpha = flashProgress * 0.7;
+      ctx.lineWidth = 3;
+      const expand = (1 - flashProgress) * 10;
+      ctx.strokeRect(ix - expand, iy - expand, iconSize + expand * 2, iconSize + expand * 2);
+      ctx.restore();
+      // Effect name overhead
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillStyle = tierColor;
+      ctx.shadowColor = tierColor;
+      ctx.shadowBlur = 4;
+      ctx.textAlign = isP1 ? 'left' : 'right';
+      const labelX = isP1 ? x : x + p.equippedAugments.length * (iconSize + gap) - gap;
+      ctx.fillText(aug.nameJa, labelX, iy - 6);
+      ctx.shadowBlur = 0;
+    }
+  }
+  ctx.textAlign = 'left';
+}
+
 // ============================================================
 // STAGE SELECT SCREEN
 // ============================================================
@@ -5954,6 +6014,21 @@ const AUGMENTS = {
 // Tier color codes for HUD / draft UI (Sprint 2 consumer).
 const AUGMENT_TIER_COLORS = { C: '#9aa3ad', R: '#3da9fc', L: '#f5b700' };
 
+// Sprint 2-6: HUD-side flash configuration. The dispatcher (fireAugmentEvent
+// below) captures any `_<augId>Flash = true` flag on a dispatched event and
+// stores `AUGMENT_FLASH_FRAMES` on `p._augFlash[augId]`. drawAugmentIcons
+// then reads this and renders an expanding glow + name overlay.
+const AUGMENT_FLASH_FRAMES = 60; // 1 second at 60 fps
+
+// Compact 2-letter labels for the 32×32 HUD icon (icon is too small for
+// the full Japanese name). Used by drawAugmentIcons.
+const AUGMENT_HUD_ABBREV = {
+  skyran: 'SR', high_jumper: 'HJ', air_dash: 'AD', anthem_of_return: 'AR',
+  first_strike: 'FS', grappler: 'GR', sky_killer: 'SK',
+  iron_shield: 'IS', rebound: 'RB',
+  meter_boost: 'MB', just_parry: 'JP', last_stand: 'LS',
+};
+
 // Index by category — used by the draft抽選アルゴリズム (Sprint 2).
 const AUGMENTS_BY_CATEGORY = {
   movement: ['skyran', 'high_jumper', 'air_dash', 'anthem_of_return'],
@@ -5966,14 +6041,27 @@ const AUGMENTS_BY_CATEGORY = {
 const AUGMENTS_BY_TIER = { C: [], R: [], L: [] };
 for (const _augId in AUGMENTS) AUGMENTS_BY_TIER[AUGMENTS[_augId].tier].push(_augId);
 
-// Dispatch entry-point. Sprint 2+ wires this into damage-calc, hit-resolution,
+// Dispatch entry-point. Wires augments into damage-calc, hit-resolution,
 // KO, respawn, just-guard, and landing paths. Returns the (possibly-mutated) ev.
+//
+// Sprint 2-6: After dispatch, capture any `_<augId>Flash` flags into per-
+// player flash timers so the HUD layer can render a glow + effect-name
+// overlay. The augment definitions don't import HUD; this dispatcher is
+// the single bridge between event flags and visual feedback.
 function fireAugmentEvent(p, ev) {
   if (!p || !p.equippedAugments) return ev;
   for (const aug of p.equippedAugments) {
     if (aug && typeof aug.onMatchEvent === 'function') {
       try { aug.onMatchEvent(p, ev); }
       catch (e) { console.warn('augment event error', aug.id, ev.type, e); }
+    }
+  }
+  // Capture HUD flash flags (e.g. ev._reboundFlash, ev._first_strikeFlash).
+  if (!p._augFlash) p._augFlash = {};
+  for (const k in ev) {
+    if (k.length > 6 && k.charAt(0) === '_' && k.endsWith('Flash') && ev[k]) {
+      const augId = k.slice(1, -5); // '_reboundFlash' → 'rebound'
+      p._augFlash[augId] = AUGMENT_FLASH_FRAMES;
     }
   }
   return ev;
@@ -12205,6 +12293,12 @@ function updateBattle(dt) {
       fireAugmentEvent(p, { type: 'land' });
     }
     p._wasGrounded = p.grounded;
+    // AUGMENT: tick down per-player flash timers so the HUD glow fades over 60 frames
+    if (p._augFlash) {
+      for (const _flashKey in p._augFlash) {
+        if (p._augFlash[_flashKey] > 0) p._augFlash[_flashKey]--;
+      }
+    }
     // サイソク(2): 高速移動中残像
     if (ci === 2 && Math.abs(p.vx) > 6 && battleTime % 3 === 0) {
       sparks.push({ x: p.x, y: p.y - 35, vx: 0, vy: 0, life: 8, maxLife: 8, color: '#44FFAA', size: 15, gravity: 0, drag: 1, type: 'charGhost' });
@@ -17759,6 +17853,11 @@ function drawBattleHUD() {
       }
     }
   }
+
+  // AUGMENT: equipped-augment icons in the bottom corners (Sprint 2-6).
+  // P1 anchors flush-left at x=20; P2 anchors flush-right (canvas 960 - 2 icons - margin).
+  if (players[0]) drawAugmentIcons(players[0], 20, 602, true);
+  if (players[1]) drawAugmentIcons(players[1], 872, 602, false);
 }
 
 function drawPlayerHUD(x, y, player, label, color) {
