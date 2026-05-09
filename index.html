@@ -5405,8 +5405,462 @@ const LAND_LAG_FASTFALL = 4;     // 急降下着地硬直
 const WALL_BOUNCE_THRESHOLD = 10; // この速度以上で壁バウンド発生
 const WALL_BOUNCE_FACTOR = -0.6;  // バウンド時の速度反転率
 const CEILING_BOUNCE_FACTOR = -0.5;
-const MAX_STOCKS = 3;
+const MAX_STOCKS = 2;
 const RESPAWN_TIME = 90;
+
+// ============================================================
+// AUGMENT BRAWL — AUGMENT SYSTEM (Phase 1, Sprint 1: data model)
+// ============================================================
+// Match-modifier perks drafted before each match (5 cards → pick 2).
+// Each player's `equippedAugments[]` holds up to 2 augment objects.
+//
+// AUGMENT SHAPE (mirrors spec interface):
+//   id          string  — stable lookup key (e.g. 'skyran')
+//   name        string  — English display
+//   nameJa      string  — Japanese display
+//   category    'movement' | 'offense' | 'defense' | 'special'
+//   tier        'C' | 'R' | 'L'
+//   description string  — drafted-card text
+//   apply(p)            — required; runs once at match init. Sets passive
+//                         multipliers / flags on the player object.
+//   onMatchEvent(p,ev)  — optional; runs when gameplay code dispatches
+//                         a MatchEvent via fireAugmentEvent().
+//
+// SPEC ↔ EXISTING-CODE PROPERTY MAPPING
+//   spec name             existing identifier              augment writes
+//   ────────────────────  ───────────────────────────────  ─────────────────────────
+//   airAcceleration       AIR_ACCEL (global)               p.airAccelMult
+//   jumpHeight            p.jumpPower (per-char) +
+//                         characters[charIdx].jumpPower    p.jumpPowerMult
+//   meterGain             p.ultimateGauge (state)          p.meterGainMult
+//   invincibilityFrames   p.invincibleTimer (countdown)    written directly
+//   shieldRegen           GUARD_REGEN_RATE (global)        p.shieldRegenMult
+//   shieldMaxHP           GUARD_MAX_DURABILITY (global)    p.guardDurabilityMaxMult
+//   damageDealt           applyHit() base damage           p.firstStrikeMult,
+//                                                          p.lastStandDamageMult
+//   throwDamage           CHAR_THROW_DMG[] in applyThrow   p.throwDamageMult
+//   aerialKnockback       calcKnockback() kbBase/kbScale   p.aerialKbMult
+//   stun (on opponent)    p.stunned (frames)               written directly
+//
+// Sprint 2+ tasks wire the existing gameplay code to (a) read these
+// multipliers when computing the corresponding stat, and (b) dispatch
+// the events listed below at the right moments. Task 1 only defines
+// the data — no existing gameplay paths are mutated yet.
+//
+// MATCH EVENT TYPES (the `ev.type` strings augments listen for)
+//   { type: 'compute_outgoing_damage',     target, attackType, isAerial,
+//                                          isThrow, damage }   // mutate ev.damage
+//   { type: 'compute_outgoing_knockback',  target, attackType, isAerial,
+//                                          kbBase, kbScale }   // mutate kbBase/kbScale
+//   { type: 'hit_landed',     target, damage, attackType, isAerial, isThrow }
+//   { type: 'hit_taken',      attacker, damage, attackType }
+//   { type: 'stock_lost',     stocksLeft }
+//   { type: 'respawn' }
+//   { type: 'just_guard',     attacker }
+//   { type: 'land' }
+//
+// HUD-flash flags: augments set `ev._{augmentId}Flash = true` on the
+// dispatched event so the HUD layer (Sprint 2) can show an icon flash
+// without each augment importing the HUD module.
+// ============================================================
+
+const AUGMENTS = {
+  // ─── MOVEMENT (4) ─────────────────────────────────────────
+  skyran: {
+    id: 'skyran', name: 'Sky Run', nameJa: 'スカイラン',
+    category: 'movement', tier: 'C',
+    description: '空中横移動加速度 +50%',
+    apply(p) { p.airAccelMult = (p.airAccelMult || 1) * 1.5; },
+  },
+  high_jumper: {
+    id: 'high_jumper', name: 'High Jumper', nameJa: 'ハイジャンパー',
+    category: 'movement', tier: 'C',
+    description: 'ジャンプ高度 +25%',
+    apply(p) { p.jumpPowerMult = (p.jumpPowerMult || 1) * 1.25; },
+  },
+  air_dash: {
+    id: 'air_dash', name: 'Air Dash', nameJa: 'エアダッシュ',
+    category: 'movement', tier: 'R',
+    description: '空中で最大5回、瞬間横移動（約200px）。発動時2F無敵',
+    apply(p) {
+      p.airDashMaxCharges = 5;
+      p.airDashCharges = 5;
+      p.airDashDistance = 200;
+      p.airDashInvincFrames = 2;
+    },
+    onMatchEvent(p, ev) {
+      if (ev.type === 'land') p.airDashCharges = p.airDashMaxCharges;
+    },
+  },
+  anthem_of_return: {
+    id: 'anthem_of_return', name: 'Anthem of Return', nameJa: 'アンセム・オブ・リターン',
+    category: 'movement', tier: 'L',
+    description: '場外時、空中ジャンプ回数が無制限',
+    apply(p) { p.anthemOfReturn = true; },
+  },
+
+  // ─── OFFENSE (3) ──────────────────────────────────────────
+  first_strike: {
+    id: 'first_strike', name: 'First Strike', nameJa: 'ファースト・ストライク',
+    category: 'offense', tier: 'C',
+    description: '各ストックの最初の1発が +50%ダメージ',
+    apply(p) {
+      p.firstStrikeMult = 1.5;
+      p.firstStrikePending = true;
+    },
+    onMatchEvent(p, ev) {
+      if (ev.type === 'respawn') {
+        p.firstStrikePending = true;
+      } else if (ev.type === 'compute_outgoing_damage' && p.firstStrikePending) {
+        ev.damage *= p.firstStrikeMult;
+        p.firstStrikePending = false;
+        ev._first_strikeFlash = true;
+      }
+    },
+  },
+  grappler: {
+    id: 'grappler', name: 'Grappler', nameJa: 'グラップラー',
+    category: 'offense', tier: 'C',
+    description: '投げダメージ +40%',
+    apply(p) { p.throwDamageMult = (p.throwDamageMult || 1) * 1.4; },
+  },
+  sky_killer: {
+    id: 'sky_killer', name: 'Sky Killer', nameJa: 'スカイ・キラー',
+    category: 'offense', tier: 'R',
+    description: '空中攻撃の撃墜倍率 +15%',
+    apply(p) { p.aerialKbMult = (p.aerialKbMult || 1) * 1.15; },
+  },
+
+  // ─── DEFENSE (2) ──────────────────────────────────────────
+  iron_shield: {
+    id: 'iron_shield', name: 'Iron Shield', nameJa: 'アイアン・シールド',
+    category: 'defense', tier: 'C',
+    description: 'ガード回復速度 +50%、ガード破壊耐性 +25%',
+    apply(p) {
+      p.shieldRegenMult = (p.shieldRegenMult || 1) * 1.5;
+      p.guardDurabilityMaxMult = (p.guardDurabilityMaxMult || 1) * 1.25;
+      // Refill current shield to the boosted ceiling so the upgrade is visible at match start.
+      p.guardDurability = GUARD_MAX_DURABILITY * p.guardDurabilityMaxMult;
+    },
+  },
+  rebound: {
+    id: 'rebound', name: 'Rebound', nameJa: 'リバウンド',
+    category: 'defense', tier: 'R',
+    description: '被弾後 0.3秒（18F）追撃無効',
+    apply(p) { /* event-driven; no passive */ },
+    onMatchEvent(p, ev) {
+      if (ev.type === 'hit_taken') {
+        p.invincibleTimer = Math.max(p.invincibleTimer || 0, 18);
+        ev._reboundFlash = true;
+      }
+    },
+  },
+
+  // ─── SPECIAL (3) ──────────────────────────────────────────
+  meter_boost: {
+    id: 'meter_boost', name: 'Meter Boost', nameJa: 'メーター・ブースト',
+    category: 'special', tier: 'C',
+    description: '必殺ゲージ蓄積 +25%',
+    apply(p) { p.meterGainMult = (p.meterGainMult || 1) * 1.25; },
+  },
+  just_parry: {
+    id: 'just_parry', name: 'Just Parry', nameJa: 'ジャスト・パリィ',
+    category: 'special', tier: 'R',
+    description: 'シールド出始め4F以内に被弾でカウンター、相手0.5秒（30F）スタン',
+    apply(p) { p.justParryStunFrames = 30; },
+    onMatchEvent(p, ev) {
+      if (ev.type === 'just_guard' && ev.attacker) {
+        ev.attacker.stunned = Math.max(ev.attacker.stunned || 0, p.justParryStunFrames);
+        ev._just_parryFlash = true;
+      }
+    },
+  },
+  last_stand: {
+    id: 'last_stand', name: 'Last Stand', nameJa: 'ラスト・スタンド',
+    category: 'special', tier: 'L',
+    description: '残り1ストック時、攻撃・移動速度・耐久 すべて+20%',
+    apply(p) {
+      p.lastStandDamageMult = 1.2;
+      p.lastStandSpeedMult = 1.2;
+      p.lastStandDamageTakenMult = 0.8;
+      // Already on the brink? Activate immediately. (At match start with MAX_STOCKS≥2 this is false.)
+      p.lastStandActive = (p.stocks === 1);
+    },
+    onMatchEvent(p, ev) {
+      if (ev.type === 'stock_lost' || ev.type === 'respawn') {
+        p.lastStandActive = (p.stocks === 1);
+      } else if (ev.type === 'compute_outgoing_damage' && p.lastStandActive) {
+        ev.damage *= p.lastStandDamageMult;
+      }
+      // Speed (lastStandSpeedMult) and damage-taken (lastStandDamageTakenMult)
+      // are read directly off the player by movement/applyHit code in Sprint 1 Task 6.
+    },
+  },
+};
+
+// Tier color codes for HUD / draft UI (Sprint 2 consumer).
+const AUGMENT_TIER_COLORS = { C: '#9aa3ad', R: '#3da9fc', L: '#f5b700' };
+
+// Index by category — used by the draft抽選アルゴリズム (Sprint 2).
+const AUGMENTS_BY_CATEGORY = {
+  movement: ['skyran', 'high_jumper', 'air_dash', 'anthem_of_return'],
+  offense:  ['first_strike', 'grappler', 'sky_killer'],
+  defense:  ['iron_shield', 'rebound'],
+  special:  ['meter_boost', 'just_parry', 'last_stand'],
+};
+
+// Index by tier — used by the C案 draft pool generator (Sprint 2: 3C + 1R/L + 1R).
+const AUGMENTS_BY_TIER = { C: [], R: [], L: [] };
+for (const _augId in AUGMENTS) AUGMENTS_BY_TIER[AUGMENTS[_augId].tier].push(_augId);
+
+// Dispatch entry-point. Sprint 2+ wires this into damage-calc, hit-resolution,
+// KO, respawn, just-guard, and landing paths. Returns the (possibly-mutated) ev.
+function fireAugmentEvent(p, ev) {
+  if (!p || !p.equippedAugments) return ev;
+  for (const aug of p.equippedAugments) {
+    if (aug && typeof aug.onMatchEvent === 'function') {
+      try { aug.onMatchEvent(p, ev); }
+      catch (e) { console.warn('augment event error', aug.id, ev.type, e); }
+    }
+  }
+  return ev;
+}
+
+// Apply entry-point. Task 2 calls this from initBattle() after createPlayer().
+function applyEquippedAugments(p) {
+  if (!p || !p.equippedAugments) return;
+  for (const aug of p.equippedAugments) {
+    if (aug && typeof aug.apply === 'function') {
+      try { aug.apply(p); }
+      catch (e) { console.warn('augment apply error', aug && aug.id, e); }
+    }
+  }
+}
+
+// ─── Pending augment equip: written before a match, consumed by initBattle ───
+// The draft UI (Sprint 2) and the dev console both write here. State survives
+// match end so 「もう一度」 replays with the same loadout; a new draft just
+// overwrites the entry.
+const pendingAugmentEquip = { 0: [], 1: [] };
+
+function setPendingAugments(playerIdx, augmentIds) {
+  if (playerIdx !== 0 && playerIdx !== 1) {
+    throw new Error('setPendingAugments: playerIdx must be 0 or 1, got ' + playerIdx);
+  }
+  if (!Array.isArray(augmentIds)) {
+    throw new Error('setPendingAugments: augmentIds must be an array, got ' + typeof augmentIds);
+  }
+  if (augmentIds.length > 2) {
+    throw new Error('setPendingAugments: max 2 augments per player, got ' + augmentIds.length);
+  }
+  if (new Set(augmentIds).size !== augmentIds.length) {
+    throw new Error('setPendingAugments: duplicate augment id in ' + JSON.stringify(augmentIds));
+  }
+  for (const id of augmentIds) {
+    if (!AUGMENTS[id]) {
+      throw new Error('setPendingAugments: unknown augment id "' + id + '"');
+    }
+  }
+  pendingAugmentEquip[playerIdx] = augmentIds.slice();
+  return pendingAugmentEquip[playerIdx].slice();
+}
+
+function getPendingAugments(playerIdx) {
+  return (pendingAugmentEquip[playerIdx] || []).slice();
+}
+
+function resolvePendingAugments(playerIdx) {
+  return (pendingAugmentEquip[playerIdx] || [])
+    .map(id => AUGMENTS[id])
+    .filter(Boolean);
+}
+
+function clearPendingAugments() {
+  pendingAugmentEquip[0] = [];
+  pendingAugmentEquip[1] = [];
+}
+
+// ─── Draft system (Sprint 2) ───────────────────────────────
+// Sprint 2 introduces the augmentdraft scene where both players pick 2 of 5
+// presented augments. The pool is generated per spec §4.2 (C案):
+//   slots 1-3: 3 unique Commons
+//   slot 4:    10% Legendary, 90% Rare
+//   slot 5:    1 Rare, distinct from slot 4 if slot 4 was also Rare
+// This block defines the data layer (pool generator + state struct) and a
+// commit helper. Scene wiring, UI render, and input handling come in Sprint
+// 2-3 / 2-4 / 2-5 — those layers consume `draftState` and call the helpers
+// below.
+
+const LEGENDARY_DROP_RATE = 0.10;
+const DRAFT_TIMER_FRAMES = 30 * 60;   // 30 sec at 60 fps
+const DRAFT_REVEAL_FRAMES = 60;       // 1 sec opponent-pick reveal anim
+const DRAFT_PICKS_PER_PLAYER = 2;
+const DRAFT_POOL_SIZE = 5;
+
+// Pick up to `n` unique IDs from `pool`, skipping anything already in `exclude`.
+function sampleUniqueAugments(pool, n, exclude) {
+  const ex = exclude || [];
+  const remaining = pool.filter(id => !ex.includes(id));
+  const out = [];
+  while (out.length < n && remaining.length > 0) {
+    const idx = Math.floor(Math.random() * remaining.length);
+    out.push(remaining.splice(idx, 1)[0]);
+  }
+  return out;
+}
+
+// Build a 5-card draft pool. Returns an array of augment IDs.
+function generateDraftPool() {
+  const pool = [];
+  // 3 unique Commons.
+  pool.push(...sampleUniqueAugments(AUGMENTS_BY_TIER.C, 3));
+  // Slot 4: 10% Legendary, else Rare.
+  if (Math.random() < LEGENDARY_DROP_RATE && AUGMENTS_BY_TIER.L.length > 0) {
+    pool.push(sampleUniqueAugments(AUGMENTS_BY_TIER.L, 1)[0]);
+  } else {
+    pool.push(sampleUniqueAugments(AUGMENTS_BY_TIER.R, 1)[0]);
+  }
+  // Slot 5: Rare, distinct from anything already in pool.
+  pool.push(sampleUniqueAugments(AUGMENTS_BY_TIER.R, 1, pool)[0]);
+  return pool;
+}
+
+// Per-match draft state. Lives across the augmentdraft scene; reset each entry.
+//   pool         the 5 augment IDs being offered this draft
+//   cursor       [P1 cursor index, P2 cursor index] in 0..pool.length-1
+//   locks        [P1 locked IDs (≤2), P2 locked IDs (≤2)]
+//   timer        frames remaining; counts down; 0 triggers auto-fill
+//   phase        'idle' before scene entry, 'picking' while drafting,
+//                'revealing' during opponent-pick reveal, 'done' after commit
+//   revealTimer  frames into the reveal animation (0..DRAFT_REVEAL_FRAMES)
+const draftState = {
+  pool: [],
+  cursor: [0, 0],
+  locks: [[], []],
+  timer: 0,
+  phase: 'idle',
+  revealTimer: 0,
+};
+
+// Initialize the draft state for a fresh draft. Call this from the
+// startTransition('augmentdraft') case in Sprint 2-3.
+function resetDraftState() {
+  draftState.pool = generateDraftPool();
+  draftState.cursor = [0, 0];
+  draftState.locks = [[], []];
+  draftState.timer = DRAFT_TIMER_FRAMES;
+  draftState.phase = 'picking';
+  draftState.revealTimer = 0;
+  return draftState;
+}
+
+// Lock an augment for a given player. Returns true on success, false if the
+// pick is invalid (already locked, slot full, etc). Idempotent on duplicate.
+function lockDraftPick(playerIdx, augmentId) {
+  if (draftState.phase !== 'picking') return false;
+  if (playerIdx !== 0 && playerIdx !== 1) return false;
+  const myLocks = draftState.locks[playerIdx];
+  if (myLocks.length >= DRAFT_PICKS_PER_PLAYER) return false;
+  if (myLocks.includes(augmentId)) return false; // can't lock the same card twice
+  if (!draftState.pool.includes(augmentId)) return false;
+  myLocks.push(augmentId);
+  return true;
+}
+
+// Both players have made all their picks?
+function isDraftComplete() {
+  return draftState.locks[0].length >= DRAFT_PICKS_PER_PLAYER
+      && draftState.locks[1].length >= DRAFT_PICKS_PER_PLAYER;
+}
+
+// Commit current locks to pendingAugmentEquip. If a player hasn't filled all
+// their slots (timer expiry), auto-fill from the remaining pool. Sprint 2-5
+// calls this when the draft phase transitions to 'revealing' → 'done'.
+function commitDraftSelections() {
+  for (let pIdx = 0; pIdx < 2; pIdx++) {
+    const picks = draftState.locks[pIdx].slice();
+    while (picks.length < DRAFT_PICKS_PER_PLAYER) {
+      const remaining = draftState.pool.filter(id => !picks.includes(id));
+      if (remaining.length === 0) break;
+      picks.push(remaining[Math.floor(Math.random() * remaining.length)]);
+    }
+    setPendingAugments(pIdx, picks);
+  }
+  draftState.phase = 'done';
+  return [draftState.locks[0].slice(), draftState.locks[1].slice()];
+}
+
+// ─── Dev console hooks ─────────────────────────────────────
+// Available in the browser console:
+//   equipAugments(0, ['skyran', 'high_jumper'])  // P1
+//   equipAugments(1, ['rebound', 'last_stand'])  // P2
+//   getEquippedAugments(0)  // { pending: [...], live: [...] | null }
+//   listAugments()          // table of all 12
+//   clearPendingAugments()
+// Effects take hold the next time initBattle() runs (i.e. when the next match
+// starts). This satisfies the Sprint 1 acceptance criterion: dev can equip any
+// 2 augments to any character and start a match.
+if (typeof window !== 'undefined') {
+  window.equipAugments = function(playerIdx, augmentIds) {
+    setPendingAugments(playerIdx, augmentIds || []);
+    const equipped = getPendingAugments(playerIdx);
+    console.log('[augment] P' + (playerIdx + 1) + ' pending equip:',
+                equipped.length ? equipped.join(', ') : '(none)');
+    console.log('[augment] effects apply when the next match starts (initBattle)');
+    return equipped;
+  };
+  window.getEquippedAugments = function(playerIdx) {
+    const live = (typeof players !== 'undefined' && players[playerIdx])
+      ? (players[playerIdx].equippedAugments || []).map(a => a && a.id)
+      : null;
+    return { pending: getPendingAugments(playerIdx), live };
+  };
+  window.listAugments = function() {
+    const rows = Object.values(AUGMENTS).map(a => ({
+      id: a.id, nameJa: a.nameJa, tier: a.tier, category: a.category, description: a.description,
+    }));
+    console.table(rows);
+    return Object.keys(AUGMENTS);
+  };
+  window.clearPendingAugments = clearPendingAugments;
+  // Expose the registry itself for advanced inspection (read-only convention).
+  window.AUGMENTS = AUGMENTS;
+
+  // Sprint 2-2 draft helpers — used to validate the pool generator and inspect
+  // live draft state from the console while the augmentdraft scene is active.
+  window.generateDraftPool = generateDraftPool;
+  window.draftState = draftState;
+  window.testDraftPool = function(trials) {
+    const n = trials || 1000;
+    const stats = { total: 0, sizeWrong: 0, dupes: 0, slot4Legendary: 0, slot4Rare: 0, missingTier: 0 };
+    for (let i = 0; i < n; i++) {
+      const pool = generateDraftPool();
+      stats.total++;
+      if (pool.length !== DRAFT_POOL_SIZE) stats.sizeWrong++;
+      if (new Set(pool).size !== pool.length) stats.dupes++;
+      const slot4Tier = AUGMENTS[pool[3]] && AUGMENTS[pool[3]].tier;
+      if (slot4Tier === 'L') stats.slot4Legendary++;
+      else if (slot4Tier === 'R') stats.slot4Rare++;
+      // first 3 must all be C
+      for (let j = 0; j < 3; j++) {
+        const t = AUGMENTS[pool[j]] && AUGMENTS[pool[j]].tier;
+        if (t !== 'C') stats.missingTier++;
+      }
+      // slot 5 must be R
+      if (AUGMENTS[pool[4]] && AUGMENTS[pool[4]].tier !== 'R') stats.missingTier++;
+    }
+    const lPct = (stats.slot4Legendary / stats.total * 100).toFixed(1);
+    console.log(
+      '[draft test] trials=' + stats.total,
+      '| L@slot4=' + stats.slot4Legendary + ' (' + lPct + '%, target ~10%)',
+      '| R@slot4=' + stats.slot4Rare,
+      '| dupes=' + stats.dupes,
+      '| sizeWrong=' + stats.sizeWrong,
+      '| tierWrong=' + stats.missingTier
+    );
+    return stats;
+  };
+}
 
 const platforms = [];
 
@@ -8158,6 +8612,8 @@ function createPlayer(id, charIdx, startX) {
     poyoDoubleHitTimer: 0,    // ぽよ: 2回目攻撃発動タイマー
     poyoDoubleHitData: null,  // ぽよ: 2回目攻撃データ
     poyoDoubleHitTarget: null,// ぽよ: 2回目攻撃対象
+    // AUGMENT BRAWL: equipped augments for this match (populated in initBattle from pendingAugmentEquip)
+    equippedAugments: [],
   };
 }
 
@@ -8241,6 +8697,14 @@ function initBattle() {
     createPlayer(0, p1Select, 350),
     createPlayer(1, p2Select, 610),
   ];
+  // AUGMENT BRAWL: install per-match augments and apply their passive effects.
+  // pendingAugmentEquip is populated by the draft UI (Sprint 2) or dev console.
+  // Each player gets a fresh equippedAugments array so the previous match's
+  // multipliers don't carry over (createPlayer rebuilds from scratch each match).
+  players[0].equippedAugments = resolvePendingAugments(0);
+  players[1].equippedAugments = resolvePendingAugments(1);
+  applyEquippedAugments(players[0]);
+  applyEquippedAugments(players[1]);
   ultimateActive = false; ultimatePhase = ''; ultimateTimer = 0; ultimateHitTarget = -1;
   // Boss Rush: apply boss stat buffs to P2
   if (bossRushMode) {
@@ -8307,6 +8771,8 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
           realAttacker.attackFrame = 0;
           const pushDir = realAttacker.x < target.x ? -1 : 1;
           realAttacker.vx = pushDir * 6;
+          // AUGMENT: just_parry adds a 30F stun on top of the existing stagger
+          fireAugmentEvent(target, { type: 'just_guard', attacker: realAttacker });
         }
       }
       return;
@@ -8384,6 +8850,19 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
 
   // サム空中攻撃補正: 空中時1.3倍ダメージ
   let finalDamage = damage;
+  // AUGMENT: dispatch compute_outgoing_damage so first_strike (+50% first hit/stock)
+  // and last_stand (+20% at last stock) can multiplicatively boost outgoing damage.
+  // Multiple augments stack multiplicatively (1.5 * 1.2 = 1.8). Ordered before
+  // character bonuses so existing buffs (sam aerial, judgement, etc.) compose on top.
+  {
+    const _augOutDmgEv = { type: 'compute_outgoing_damage', target,
+      attackType: hitType,
+      isAerial: hitType === 'aerial' || hitType === 'downair',
+      isThrow: false,
+      damage: finalDamage };
+    fireAugmentEvent(attacker, _augOutDmgEv);
+    finalDamage = _augOutDmgEv.damage;
+  }
   if (attacker.charIdx === 15 && !attacker.grounded) {
     finalDamage *= 1.3;
   }
@@ -8460,6 +8939,8 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
   const targetDef = characters[target.charIdx] ? characters[target.charIdx].stats.defense : 3;
   const defMultiplier = 1.15 - targetDef * 0.07;
   finalDamage *= defMultiplier;
+  // AUGMENT: last_stand reduces damage taken to 0.8x while at last stock (apply()-set + maintained on stock_lost/respawn)
+  if (target.lastStandActive && target.lastStandDamageTakenMult) finalDamage *= target.lastStandDamageTakenMult;
   // パッシブ: うる男(5) 防御強化 被ダメ-10%
   if (target.charIdx === 5) finalDamage *= 0.9;
   // パッシブ: タンク(12) 装甲 被ダメ-15%
@@ -8567,6 +9048,9 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
   if (isNaN(finalDamage)) finalDamage = 5;
   target.damage = Math.min(999, target.damage + finalDamage);
   if (isNaN(target.damage)) target.damage = 0;
+  // AUGMENT: dispatch hit_taken so rebound (18F invincibility) and similar event-driven defenses can react.
+  // Fired AFTER damage applies so the target's current hit still lands; only follow-up hits are blocked.
+  fireAugmentEvent(target, { type: 'hit_taken', attacker, damage: finalDamage, attackType: hitType });
 
   // === 固有個性ゲージ更新（ヒット時） ===
   const aci4 = attacker.charIdx;
@@ -8729,9 +9213,9 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
 
   // 必殺技ゲージ蓄積
   const atkGaugeBonus = (attacker.charIdx === 25 && attacker.yahoPassive === 4) ? 2 : 0; // ヤッホ: ゲージ加速
-  // ゲージ蓄積（×0.5に減速）
-  if (attacker.ultimateGauge !== undefined) attacker.ultimateGauge = Math.min(100, attacker.ultimateGauge + 1.5 + atkGaugeBonus * 0.5);
-  if (target.ultimateGauge !== undefined) target.ultimateGauge = Math.min(100, target.ultimateGauge + 2.5 + (target.damage >= 50 ? 1 : 0));
+  // AUGMENT: meter_boost scales gauge gain by p.meterGainMult (+25%) for whichever side is gaining
+  if (attacker.ultimateGauge !== undefined) attacker.ultimateGauge = Math.min(100, attacker.ultimateGauge + (1.5 + atkGaugeBonus * 0.5) * (attacker.meterGainMult || 1));
+  if (target.ultimateGauge !== undefined) target.ultimateGauge = Math.min(100, target.ultimateGauge + (2.5 + (target.damage >= 50 ? 1 : 0)) * (target.meterGainMult || 1));
   playHitSE();
   const kb = calcKnockback(target.damage, kbBase, finalKbScale);
   // 体重補正: 重量級は飛びにくく、軽量級は少し飛びやすい（緩やかな補正）
@@ -8739,6 +9223,10 @@ function applyHit(attacker, target, damage, kbBase, kbScale, kbAngle, hitType) {
   const targetWeight = characters[target.charIdx] ? characters[target.charIdx].weight : 1.0;
   const weightFactor = 1 / (0.5 + targetWeight * 0.5); // 緩やかなカーブ
   let weightedKb = kb * weightFactor;
+  // AUGMENT: sky_killer +15% knockback on aerial attacks (apply()-set p.aerialKbMult)
+  if ((hitType === 'aerial' || hitType === 'downair') && attacker.aerialKbMult) {
+    weightedKb *= attacker.aerialKbMult;
+  }
   // パッシブ: ドン(1) 重量強化 吹っ飛び-10%
   if (target.charIdx === 1) weightedKb *= 0.9;
   // パッシブ: おんぱ(17) ノックバック強化 全KB+10%
@@ -10012,6 +10500,8 @@ function executeThrow(grabber, dirX, dirY) {
     }
   }
 
+  // AUGMENT: grappler boosts throw damage +40% (apply()-set p.throwDamageMult)
+  if (grabber.throwDamageMult) throwDmg *= grabber.throwDamageMult;
   target.damage = Math.min(999, target.damage + throwDmg);
   target.damageTint = 12;
   // 下投げ: 投げ無敵なし（バウンド中のコンボ追撃のため）
@@ -10678,7 +11168,7 @@ function updateBattle(dt) {
       if (hitboxCollides(pr.x - pr.w/2, pr.y - pr.h/2, pr.w, pr.h, ph.x, ph.y, ph.w, ph.h)) {
         const owner = players.find(pl => pl.id === pr.ownerId);
         const fakeAttacker = { id: pr.ownerId, x: pr.x - pr.vx * 5, charIdx: pr.ownerCharIdx, senBuffTimer: owner ? owner.senBuffTimer : 0,
-          damage: owner ? owner.damage : 0, stocks: owner ? owner.stocks : 3, dashing: false, autoBuff: owner ? owner.autoBuff : 0,
+          damage: owner ? owner.damage : 0, stocks: owner ? owner.stocks : MAX_STOCKS, dashing: false, autoBuff: owner ? owner.autoBuff : 0,
           autoBuffType: owner ? owner.autoBuffType : null, comboWindow: owner ? owner.comboWindow : 0, consecutiveHits: owner ? owner.consecutiveHits : 0,
           dSkillBuff: owner ? owner.dSkillBuff : null, dSkillCooldown: owner ? owner.dSkillCooldown : 0,
           attackData: owner ? owner.attackData : null };
@@ -10751,11 +11241,14 @@ function updateBattle(dt) {
         p.alive = true; p.invincibleTimer = 120;
         p.facingLeft = p.id === 1;
         p.attacking = false; p.hitstun = 0; p.specialState = null;
-        p.guarding = false; p.guardDurability = GUARD_MAX_DURABILITY; p.guardBreakStun = 0; p.justGuardTimer = 0;
+        // AUGMENT: iron_shield preserves the boosted max on respawn so the buff isn't erased between stocks
+        p.guarding = false; p.guardDurability = GUARD_MAX_DURABILITY * (p.guardDurabilityMaxMult || 1); p.guardBreakStun = 0; p.justGuardTimer = 0;
         p.throwImmuneTimer = 0; p.throwPhase = 0; p.throwPhaseTimer = 0; p.throwTechWindow = 0; p.throwCooldown = 0;
         p.animState = 'fall'; p.spinAngle = 0; p.damageTint = 0; p.landSquash = 0; p.jumpSquash = 0;
         p.senBuffTimer = 0;
         p.gravityDebuffTimer = 0;
+        // AUGMENT: dispatch respawn so first_strike re-arms its pending flag and last_stand re-evaluates activation
+        fireAugmentEvent(p, { type: 'respawn' });
       }
       continue;
     }
@@ -11058,7 +11551,8 @@ function updateBattle(dt) {
       // スタン終了時にガード耐久値を最低30%まで回復（即再ブレイク防止）
       if (p.guardBreakStun <= 0) {
         p.guardBreakStun = 0;
-        p.guardDurability = Math.max(p.guardDurability, GUARD_MAX_DURABILITY * 0.3);
+        // AUGMENT: iron_shield scales the post-break refill ceiling with guardDurabilityMaxMult
+        p.guardDurability = Math.max(p.guardDurability, GUARD_MAX_DURABILITY * (p.guardDurabilityMaxMult || 1) * 0.3);
       }
       p.vx *= 0.88;
       p.vy += getGravity(p);
@@ -11353,6 +11847,10 @@ function updateBattle(dt) {
         sparks.push({ x: p.x + (Math.random()-0.5)*60, y: p.y, vx: (Math.random()-0.5)*4, vy: -1-Math.random()*2, life: 12, maxLife: 12, color: '#AA8844', size: 2+Math.random()*2, gravity: 0.1, drag: 0.95 });
       }
     }
+    // AUGMENT: dispatch land event when player just touched ground (air_dash refills charges here)
+    if (p.grounded && !p._wasGrounded) {
+      fireAugmentEvent(p, { type: 'land' });
+    }
     p._wasGrounded = p.grounded;
     // サイソク(2): 高速移動中残像
     if (ci === 2 && Math.abs(p.vx) > 6 && battleTime % 3 === 0) {
@@ -11429,7 +11927,8 @@ function updateBattle(dt) {
         if (coin.y > STAGE_GROUND_Y) { coin.y = STAGE_GROUND_Y; coin.vy = -Math.abs(coin.vy) * 0.3; }
         // 落としたプレイヤーが拾う
         if (Math.hypot(coin.x - p.x, coin.y - p.y) < 40 && coin.life < 270) {
-          p.ultimateGauge = Math.min(100, p.ultimateGauge + 3);
+          // AUGMENT: meter_boost scales coin-pickup gauge gain too
+          p.ultimateGauge = Math.min(100, p.ultimateGauge + 3 * (p.meterGainMult || 1));
           sparks.push({ x: coin.x, y: coin.y, vx: 0, vy: -1, life: 10, maxLife: 10, color: '#FFD700', size: 4, gravity: -0.02, drag: 0.96 });
           p.coins.splice(cIdx, 1); continue;
         }
@@ -12196,8 +12695,12 @@ function updateBattle(dt) {
     if (p.justGuardTimer > 0) p.justGuardTimer--;
 
     // Guard durability regen when not guarding
-    if (!p.guarding && p.guardDurability < GUARD_MAX_DURABILITY) {
-      p.guardDurability = Math.min(GUARD_MAX_DURABILITY, p.guardDurability + GUARD_REGEN_RATE);
+    // AUGMENT: iron_shield raises max via guardDurabilityMaxMult and regen via shieldRegenMult
+    {
+      const _ironMax = GUARD_MAX_DURABILITY * (p.guardDurabilityMaxMult || 1);
+      if (!p.guarding && p.guardDurability < _ironMax) {
+        p.guardDurability = Math.min(_ironMax, p.guardDurability + GUARD_REGEN_RATE * (p.shieldRegenMult || 1));
+      }
     }
 
     // Guarding state: no movement, stay grounded, gauge decays over time
@@ -12355,6 +12858,26 @@ function updateBattle(dt) {
     }
     if (p.dashing && !p.grounded) p.dashing = false; // 空中ではダッシュ解除
 
+    // AUGMENT: air_dash — same-direction double-tap in air consumes a charge for an instant 200px teleport-dash
+    if (moveX !== 0 && !p.grounded && p.airDashCharges > 0 && p.hitstun <= 0) {
+      const _adElapsed = battleTime - p.lastMoveDirTime;
+      if (moveX === p.lastMoveDir && p.lastMoveDirTime > 0 && _adElapsed > 0 && _adElapsed < DASH_INPUT_WINDOW) {
+        const _adDist = p.airDashDistance || 200;
+        p.x += moveX * _adDist;
+        p.airDashCharges--;
+        p.invincibleTimer = Math.max(p.invincibleTimer, p.airDashInvincFrames || 2);
+        p.lastMoveDirTime = 0; // consume the double-tap so we don't fire again next frame
+        // visual feedback
+        for (let _adI = 0; _adI < 8; _adI++) {
+          sparks.push({ x: p.x - moveX * (Math.random() * 40), y: p.y - 30 + (Math.random() - 0.5) * 30,
+            vx: -moveX * (1 + Math.random() * 3), vy: (Math.random() - 0.5) * 2,
+            life: 12, maxLife: 12, color: '#88DDFF', size: 2 + Math.random() * 2,
+            gravity: 0.02, drag: 0.93, type: 'dust' });
+        }
+        hitEffects.push({ x: p.x, y: p.y - 30, life: 8, maxLife: 8, color: '#AAFFFF', size: 25, type: 'ring' });
+      }
+    }
+
     // マイクロ(20): 分離/合体切り替え（↓↓入力）
     if (p.charIdx === 20 && p.grounded && p.microSplitCooldown <= 0 && !p.attacking && p.hitstun <= 0) {
       // ↓キー2連打検出（ダッシュ検出と同様の仕組み）
@@ -12499,7 +13022,9 @@ function updateBattle(dt) {
     }
 
     // === ジャンプ処理（上昇カーブ付き） ===
-    if (jumpPress && !p.jumpUsed && p.jumps > 0) {
+    // AUGMENT: anthem_of_return grants unlimited air jumps while offstage (jump count not consumed)
+    const _augOffstage = p.anthemOfReturn && (p.x < STAGE_LEFT || p.x > STAGE_RIGHT);
+    if (jumpPress && !p.jumpUsed && (p.jumps > 0 || _augOffstage)) {
       let jumpMult = 1.15;
       if (p.charIdx === 10) jumpMult *= p.dragonMode ? 1.15 : 1.1;
       if (p.bossBuffed) jumpMult *= 1.1;
@@ -12507,11 +13032,14 @@ function updateBattle(dt) {
       if (p.charIdx === 25 && p.yahoPassive === 5) jumpMult *= 1.15;
       const wJump = ch.weight || 1.0;
       const jumpWeightMult = wJump >= 1.0 ? 1.0 : (wJump >= 0.8 ? 0.88 : 0.85);
-      const finalJumpVy = ch.jumpPower * jumpMult * jumpWeightMult;
+      // AUGMENT: high_jumper amplifies every jump (apply()-set p.jumpPowerMult)
+      const finalJumpVy = ch.jumpPower * jumpMult * jumpWeightMult * (p.jumpPowerMult || 1);
       p.vy = finalJumpVy * 0.6; // 初速は最終速度の0.6倍
       p.jumpTargetVy = finalJumpVy;
       p.jumpRampTimer = 8; // 8Fかけて最終速度へ
-      p.jumps--; p.jumpUsed = true; p.grounded = false;
+      // AUGMENT: anthem_of_return — only consume a jump charge when not offstage
+      if (!_augOffstage) p.jumps--;
+      p.jumpUsed = true; p.grounded = false;
       p.fastFalling = false;
       p.jumpSquash = 6;
       playHitSound('jump');
@@ -12779,7 +13307,8 @@ function applyMovement(p, moveX, ch) {
   const cm = CHAR_MOVE[p.charIdx] || [0.70,0.75,0.45,0.88];
   // 空中慣性強化: airAccel×0.4（コンボ中は×1.4で追撃しやすく）
   const comboAirBoost = (!p.grounded && comboDisplay[p.id] && comboDisplay[p.id].count >= 1) ? 1.4 : 1.0;
-  const accel = p.grounded ? cm[0] : cm[2] * 0.4 * comboAirBoost;
+  // AUGMENT: skyran multiplies air horizontal acceleration (apply()-set p.airAccelMult)
+  const accel = p.grounded ? cm[0] : cm[2] * 0.4 * comboAirBoost * (p.airAccelMult || 1);
   let friction = p.grounded ? cm[1] * STAGE_FRICTION : 1 - (1 - cm[3]) * 0.6;
   const senSpeedMult = (p.charIdx === 18 && p.senBuffTimer > 0) ? 1.3 : 1;
   const gravDebuffMult = (p.gravityDebuffTimer > 0) ? 0.5 : 1;
@@ -12806,7 +13335,9 @@ function applyMovement(p, moveX, ch) {
   const paralysisMult = (p.paralyzed > 0) ? 0.5 : 1.0;
   const dragonSpeedMult = (p.charIdx === 10 && p.dragonMode) ? 1.2 : 1.0;
   const bossSpeedMult = p.bossBuffed ? 1.15 : 1.0;
-  const autoSpeedMult = ((p.charIdx === 10 && p.damage >= 80) ? 1.2 : (p.charIdx === 11 && p.dashing) ? Math.min(1.3, 1 + p.dashTimer * 0.002) : 1.0) * kkArmorSpeed * fearSpeedMult * poisonSpeedMult * dragonSpeedMult * bossSpeedMult * paralysisMult;
+  // AUGMENT: last_stand grants +20% movement speed while at last stock
+  const lastStandSpeedMult = (p.lastStandActive && p.lastStandSpeedMult) ? p.lastStandSpeedMult : 1.0;
+  const autoSpeedMult = ((p.charIdx === 10 && p.damage >= 80) ? 1.2 : (p.charIdx === 11 && p.dashing) ? Math.min(1.3, 1 + p.dashTimer * 0.002) : 1.0) * kkArmorSpeed * fearSpeedMult * poisonSpeedMult * dragonSpeedMult * bossSpeedMult * paralysisMult * lastStandSpeedMult;
   if (p.charIdx === 11 && p.dashing) p.dashTimer++;
   if (!p.dashing) p.dashTimer = 0;
   const targetVx = moveX * ch.moveSpeed * senSpeedMult * gravDebuffMult * saisokuMult * shaudenMult * yahoSpeedMult * microSplitSpeedMult * speedMult * dashMult * dSkillSpeedMult * autoSpeedMult;
@@ -13053,6 +13584,8 @@ function blastCheck(p) {
       });
     }
     p.stocks--;
+    // AUGMENT: dispatch stock_lost so last_stand can flip lastStandActive when stocks reach 1
+    fireAugmentEvent(p, { type: 'stock_lost', stocksLeft: p.stocks });
     playKOSE();
     playAudienceKO();
     p.alive = false;
