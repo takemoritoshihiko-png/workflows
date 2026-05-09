@@ -29,7 +29,7 @@ resize();
 window.addEventListener('resize', resize);
 
 // --- State ---
-let scene = 'title'; // 'title' | 'select' | 'difficulty' | 'stageselect' | 'vsintro' | 'battle' | 'online'
+let scene = 'title'; // 'title' | 'select' | 'difficulty' | 'augmentdraft' | 'stageselect' | 'vsintro' | 'battle' | 'online'
 let titleAlpha = 0;
 let titleFadeIn = true;
 let pressAlpha = 0;
@@ -5121,6 +5121,95 @@ function drawDifficulty(dt) {
 }
 
 // ============================================================
+// AUGMENT DRAFT SCREEN (Sprint 2-3 placeholder; Sprint 2-4 replaces drawAugmentDraft)
+// ============================================================
+// Per-frame update tick for the draft scene. Owns the phase machine:
+//   picking → revealing → done (then startTransition('stageselect'))
+// Input-driven picks happen in Sprint 2-5; until then, the timer expiring
+// (or both players' locks reaching 2 via dev console) triggers commit.
+function updateAugmentDraft() {
+  if (draftState.phase === 'picking') {
+    if (draftState.timer > 0) draftState.timer--;
+    if (isDraftComplete() || draftState.timer <= 0) {
+      commitDraftSelections();
+      draftState.phase = 'revealing';
+      draftState.revealTimer = DRAFT_REVEAL_FRAMES;
+    }
+  } else if (draftState.phase === 'revealing') {
+    if (draftState.revealTimer > 0) draftState.revealTimer--;
+    if (draftState.revealTimer <= 0 && !transitioning) {
+      draftState.phase = 'done';
+      startTransition('stageselect');
+    }
+  }
+}
+
+// Placeholder render — Sprint 2-4 replaces this with the full card layout.
+// For now we draw the pool textually so the flow is testable end-to-end.
+function drawAugmentDraft(dt) {
+  // Background
+  ctx.fillStyle = '#0a0a14';
+  ctx.fillRect(0, 0, 960, 640);
+  // Title
+  ctx.font = 'bold 32px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#FFD700'; ctx.shadowColor = '#FFD700'; ctx.shadowBlur = 8;
+  ctx.fillText('AUGMENT DRAFT', 480, 60);
+  ctx.shadowBlur = 0;
+  // Subtitle (placeholder notice for Sprint 2-3)
+  ctx.font = '13px sans-serif'; ctx.fillStyle = '#888';
+  ctx.fillText('(Sprint 2-3 placeholder — full UI in 2-4, input in 2-5)', 480, 82);
+  // Timer
+  const secs = Math.ceil(draftState.timer / 60);
+  ctx.font = 'bold 22px sans-serif';
+  ctx.fillStyle = secs <= 5 ? '#FF4444' : (secs <= 10 ? '#FFCC00' : '#FFFFFF');
+  ctx.fillText('残り時間: ' + Math.max(0, secs), 480, 120);
+  // Pool listing
+  ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'left';
+  for (let i = 0; i < draftState.pool.length; i++) {
+    const aug = AUGMENTS[draftState.pool[i]];
+    if (!aug) continue;
+    const tierColor = AUGMENT_TIER_COLORS[aug.tier] || '#FFFFFF';
+    const cardX = 80 + i * 160;
+    const cardY = 180;
+    // Card frame
+    ctx.fillStyle = '#1a1a26';
+    ctx.fillRect(cardX, cardY, 140, 220);
+    ctx.strokeStyle = tierColor; ctx.lineWidth = 2;
+    ctx.strokeRect(cardX, cardY, 140, 220);
+    // Tier badge
+    ctx.fillStyle = tierColor; ctx.fillRect(cardX + 8, cardY + 8, 22, 22);
+    ctx.fillStyle = '#000'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(aug.tier, cardX + 19, cardY + 23);
+    // Name
+    ctx.fillStyle = '#FFF'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(aug.nameJa, cardX + 8, cardY + 56);
+    // Effect (truncate)
+    ctx.font = '11px sans-serif'; ctx.fillStyle = '#CCC';
+    const desc = aug.description || '';
+    const wrapped = desc.length > 16 ? desc.slice(0, 16) + '…' : desc;
+    ctx.fillText(wrapped, cardX + 8, cardY + 80);
+  }
+  // Status
+  ctx.font = '14px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#AAA';
+  const p1Locks = draftState.locks[0].length;
+  const p2Locks = draftState.locks[1].length;
+  ctx.fillText('P1: ' + p1Locks + '/2 確定  |  P2: ' + p2Locks + '/2 確定  |  phase: ' + draftState.phase, 480, 440);
+  // Hint
+  ctx.fillStyle = '#666'; ctx.font = '12px sans-serif';
+  ctx.fillText('ESC: キャラ選択に戻る  |  Enter / Z (P1) / U (P2) でロック (Sprint 2-5)', 480, 580);
+  // Reveal flash
+  if (draftState.phase === 'revealing') {
+    const t = 1 - draftState.revealTimer / DRAFT_REVEAL_FRAMES;
+    ctx.fillStyle = `rgba(255, 215, 0, ${0.3 * (1 - t)})`;
+    ctx.fillRect(0, 0, 960, 640);
+    ctx.font = 'bold 28px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = '#FFD700'; ctx.shadowColor = '#FFD700'; ctx.shadowBlur = 10;
+    ctx.fillText('LOCKED IN!', 480, 320);
+    ctx.shadowBlur = 0;
+  }
+}
+
+// ============================================================
 // STAGE SELECT SCREEN
 // ============================================================
 function drawStageSelect(dt) {
@@ -5774,8 +5863,9 @@ function isDraftComplete() {
 }
 
 // Commit current locks to pendingAugmentEquip. If a player hasn't filled all
-// their slots (timer expiry), auto-fill from the remaining pool. Sprint 2-5
-// calls this when the draft phase transitions to 'revealing' → 'done'.
+// their slots (timer expiry), auto-fill from the remaining pool.
+// Sprint 2-3: phase transitions are owned by updateAugmentDraft (commit →
+// revealing → done), so this helper no longer mutates draftState.phase.
 function commitDraftSelections() {
   for (let pIdx = 0; pIdx < 2; pIdx++) {
     const picks = draftState.locks[pIdx].slice();
@@ -5786,7 +5876,6 @@ function commitDraftSelections() {
     }
     setPendingAugments(pIdx, picks);
   }
-  draftState.phase = 'done';
   return [draftState.locks[0].slice(), draftState.locks[1].slice()];
 }
 
@@ -18600,6 +18689,7 @@ function drawTransition() {
       else if (scene === 'stageselect') { stageSelectTime = 0; }
       else if (scene === 'vsintro') { vsIntroTime = 0; playVsIntroFanfare(); }
       else if (scene === 'battle') { initBattle(); }
+      else if (scene === 'augmentdraft') { resetDraftState(); }
     }
   } else {
     selectTransition = Math.max(0, selectTransition - 0.04);
@@ -20320,7 +20410,7 @@ function handleKeyDown(e) {
           p1Confirmed = true;
         }
       } else if (e.key === 'Enter' && p1Confirmed && p2Confirmed) {
-        startTransition('stageselect'); return;
+        startTransition('augmentdraft'); return;
       }
       if (!p2Confirmed) {
         if (e.key === 'a' || e.key === 'A') p2Select = (p2Select + n - 1) % n;
@@ -20348,9 +20438,16 @@ function handleKeyDown(e) {
     if (e.key === 'ArrowRight') difficultySelected = Math.min(3, difficultySelected + 1);
     if (e.key === 'Enter') {
       cpuDifficulty = difficultySelected;
-      startTransition('stageselect');
+      startTransition('augmentdraft');
     }
     if (e.key === 'Escape') startTransition('select');
+  } else if (scene === 'augmentdraft') {
+    // Sprint 2-3: ESC routes back to the previous scene (cpu mode → difficulty,
+    // local 2P → select). Lock / cursor inputs are wired in Sprint 2-5.
+    if (e.key === 'Escape') {
+      if (gameMode === 'cpu') startTransition('difficulty');
+      else startTransition('select');
+    }
   } else if (scene === 'stageselect') {
     if (e.key === 'ArrowLeft') selectedStage = (selectedStage + stages.length - 1) % stages.length;
     if (e.key === 'ArrowRight') selectedStage = (selectedStage + 1) % stages.length;
@@ -20655,6 +20752,8 @@ function gameLoop(timestamp) {
         stopVsIntroFanfare();
         startTransition('battle');
       }
+    } else if (scene === 'augmentdraft') {
+      updateAugmentDraft();
     } else if (scene === 'battle') {
       if (onlineMode && !isHost) {
         // Guest: no game simulation, only update effects
@@ -20779,6 +20878,8 @@ function gameLoop(timestamp) {
     drawSelect(FIXED_DT);
   } else if (scene === 'difficulty') {
     drawDifficulty(FIXED_DT);
+  } else if (scene === 'augmentdraft') {
+    drawAugmentDraft(FIXED_DT);
   } else if (scene === 'stageselect') {
     drawStageSelect(FIXED_DT);
   } else if (scene === 'vsintro') {
