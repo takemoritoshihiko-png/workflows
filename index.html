@@ -15863,10 +15863,76 @@ function drawBattle(dt) {
           ctx.fillStyle = '#AAAAAA';
           ctx.fillText('ESC : タイトルに戻る', 580, 540);
         } else {
+          // Sprint 2-7: Phase 5 — augment loadout summary + 3-button menu
+          // ─── Loadout summary (above the menu, below the winner display) ───
+          ctx.font = 'bold 13px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#FFD700';
+          ctx.fillText('— AUGMENT LOADOUT —', 480, 442);
+          // P1 cluster (left half)
+          if (players[0]) {
+            ctx.font = 'bold 14px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#44AAFF';
+            ctx.fillText('1P', 250, 482);
+            const p1Augs = players[0].equippedAugments || [];
+            if (p1Augs.length === 0) {
+              ctx.font = '12px sans-serif';
+              ctx.fillStyle = '#888';
+              ctx.textAlign = 'left';
+              ctx.fillText('(なし)', 270, 482);
+            } else {
+              drawAugmentIcons(players[0], 270, 466, true);
+              ctx.font = '11px sans-serif';
+              ctx.textAlign = 'left';
+              ctx.fillStyle = '#CCC';
+              const names = p1Augs.map(a => a && a.nameJa).filter(Boolean).join(' / ');
+              ctx.fillText(names, 270, 514);
+            }
+          }
+          // P2 cluster (right half)
+          if (players[1]) {
+            ctx.font = 'bold 14px sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#FF6666';
+            ctx.fillText('2P', 600, 482);
+            const p2Augs = players[1].equippedAugments || [];
+            if (p2Augs.length === 0) {
+              ctx.font = '12px sans-serif';
+              ctx.fillStyle = '#888';
+              ctx.textAlign = 'left';
+              ctx.fillText('(なし)', 620, 482);
+            } else {
+              drawAugmentIcons(players[1], 620, 466, true);
+              ctx.font = '11px sans-serif';
+              ctx.textAlign = 'left';
+              ctx.fillStyle = '#CCC';
+              const names = p2Augs.map(a => a && a.nameJa).filter(Boolean).join(' / ');
+              ctx.fillText(names, 620, 514);
+            }
+          }
+          // ─── 3-button menu ───
+          ctx.font = 'bold 16px sans-serif';
+          ctx.textAlign = 'center';
+          // [Z] もう一度
           ctx.fillStyle = '#44FF44';
-          ctx.fillText('ENTER : リマッチ', 380, 540);
+          ctx.fillText('[Z]', 200, 568);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText('もう一度', 250, 568);
+          // [X] キャラ変更
+          ctx.fillStyle = '#FFCC44';
+          ctx.fillText('[X]', 420, 568);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText('キャラ変更', 480, 568);
+          // [C] タイトル
           ctx.fillStyle = '#AAAAAA';
-          ctx.fillText('ESC : キャラ変更', 580, 540);
+          ctx.fillText('[C]', 660, 568);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText('タイトル', 720, 568);
+          // Footnote
+          ctx.font = '10px sans-serif';
+          ctx.fillStyle = '#666';
+          ctx.fillText('Enter / Esc も使えます  |  2P: U / I / O', 480, 590);
         }
       }
       ctx.globalAlpha = 1;
@@ -20833,7 +20899,7 @@ function handleKeyDown(e) {
       startTransition('title');
       return;
     }
-    if (gameOver && gameSetTimer > 180 && e.key === 'Enter') {
+    if (gameOver && gameSetTimer > 180 && (e.key === 'Enter' || e.key === 'z' || e.key === 'Z' || e.key === 'u' || e.key === 'U')) {
       if (bossRushMode) {
         if (winner === 0) {
           // Player won - advance to next boss or clear
@@ -20869,10 +20935,19 @@ function handleKeyDown(e) {
       // リマッチ
       initBattle(); return;
     }
-    if (gameOver && gameSetTimer > 180 && e.key === 'Escape') {
+    if (gameOver && gameSetTimer > 180 && (e.key === 'Escape' || e.key === 'x' || e.key === 'X' || e.key === 'i' || e.key === 'I')) {
+      // Sprint 2-7: クリア augment loadout when changing chars (design doc §2.3)
+      if (!bossRushMode) clearPendingAugments();
       stopBGM();
       bossRushMode = false;
       startTransition('select'); return;
+    }
+    // Sprint 2-7: タイトルボタン — clear augments + back to title (new in Phase 1)
+    if (gameOver && gameSetTimer > 180 && (e.key === 'c' || e.key === 'C' || e.key === 'o' || e.key === 'O')) {
+      if (!bossRushMode) clearPendingAugments();
+      stopBGM();
+      bossRushMode = false;
+      startTransition('title'); return;
     }
     if (!battleStarted || gameOver) return;
     const p1 = players[0], p2 = players[1];
