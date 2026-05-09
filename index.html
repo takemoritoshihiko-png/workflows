@@ -5144,6 +5144,49 @@ function updateAugmentDraft() {
   }
 }
 
+// Sprint 2-5: per-player input handler for the augmentdraft scene.
+//
+// P1 (left side):  ←/→ cursor, Z lock, X cancel
+// P2 (right side): A/D cursor, U lock, I cancel
+// ESC: bail out — back to 'difficulty' (cpu mode) or 'select' (local 2P)
+//
+// Locking is shared-pool: both players may lock the same card (spec §4.2).
+// Cancel pops the player's most recent lock — useful if they mis-clicked.
+// All inputs are no-ops outside the 'picking' phase (revealing / done / idle).
+function handleDraftKeyDown(key, mode) {
+  // ESC always bails (only meaningful in picking — leave the reveal/done
+  // animations to play out cleanly instead of letting the user abort them).
+  if (key === 'Escape') {
+    if (draftState.phase === 'picking') {
+      startTransition(mode === 'cpu' ? 'difficulty' : 'select');
+    }
+    return;
+  }
+  if (draftState.phase !== 'picking') return;
+  const poolLen = draftState.pool.length;
+  if (poolLen === 0) return;
+  // ─── P1 ───
+  if (key === 'ArrowLeft') {
+    draftState.cursor[0] = (draftState.cursor[0] - 1 + poolLen) % poolLen;
+  } else if (key === 'ArrowRight') {
+    draftState.cursor[0] = (draftState.cursor[0] + 1) % poolLen;
+  } else if (key === 'z' || key === 'Z') {
+    lockDraftPick(0, draftState.pool[draftState.cursor[0]]);
+  } else if (key === 'x' || key === 'X') {
+    if (draftState.locks[0].length > 0) draftState.locks[0].pop();
+  }
+  // ─── P2 ───
+  else if (key === 'a' || key === 'A') {
+    draftState.cursor[1] = (draftState.cursor[1] - 1 + poolLen) % poolLen;
+  } else if (key === 'd' || key === 'D') {
+    draftState.cursor[1] = (draftState.cursor[1] + 1) % poolLen;
+  } else if (key === 'u' || key === 'U') {
+    lockDraftPick(1, draftState.pool[draftState.cursor[1]]);
+  } else if (key === 'i' || key === 'I') {
+    if (draftState.locks[1].length > 0) draftState.locks[1].pop();
+  }
+}
+
 // Sprint 2-4: full draft UI per design doc Option A (5 cards horizontal row).
 // Layout: title + countdown + 5 cards + dual cursors + status bar + hints +
 // reveal flash. Player colors: P1 = #44AAFF (blue), P2 = #FF6666 (red).
@@ -20663,12 +20706,7 @@ function handleKeyDown(e) {
     }
     if (e.key === 'Escape') startTransition('select');
   } else if (scene === 'augmentdraft') {
-    // Sprint 2-3: ESC routes back to the previous scene (cpu mode → difficulty,
-    // local 2P → select). Lock / cursor inputs are wired in Sprint 2-5.
-    if (e.key === 'Escape') {
-      if (gameMode === 'cpu') startTransition('difficulty');
-      else startTransition('select');
-    }
+    handleDraftKeyDown(e.key, gameMode);
   } else if (scene === 'stageselect') {
     if (e.key === 'ArrowLeft') selectedStage = (selectedStage + stages.length - 1) % stages.length;
     if (e.key === 'ArrowRight') selectedStage = (selectedStage + 1) % stages.length;
